@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="hi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>भेड़ टक्कर</title>
+<style>
+body{margin:0;background:#2f6b3a;color:#fff;font-family:system-ui,sans-serif;text-align:center;user-select:none;-webkit-user-select:none}
+h1{margin:10px}
+canvas{width:100%;max-width:800px;background:#a9dcf2;display:block;margin:auto}
+input,button{font-size:18px;padding:12px 18px;margin:6px;border:0;border-radius:8px}
+button{background:#ffd23f;color:#222;touch-action:none}
+</style>
+</head>
+<body>
+<h1>भेड़ टक्कर</h1>
+<div id="lobby">
+  <input id="room" placeholder="रूम कोड, जैसे DOST1" maxlength="12">
+  <button id="join">दोस्त के साथ</button>
+  <button id="rand">कोई भी खिलाड़ी</button>
+  <button id="solo">कंप्यूटर से लड़ें</button>
+</div>
+<p id="status">दोनों खिलाड़ी एक ही रूम कोड डालें।</p>
+<canvas id="c" width="800" height="360"></canvas>
+<div>
+  <button data-k="l">◀ बाएँ</button>
+  <button data-k="j">कूदें</button>
+  <button data-k="a">टक्कर!</button>
+  <button data-k="b">ढाल</button>
+  <button data-k="r">दाएँ ▶</button>
+</div>
+<button id="mic">माइक बंद है 🔇</button>
+<button id="again" hidden>दोबारा खेलें</button>
+<audio id="voice" autoplay></audio>
+<script>
+const $ = q => document.getElementById(q), g = $('c').getContext('2d');
+let ws, me, pc, sender, track, pending = [], chain = Promise.resolve();
+let state = { s: [{ x: 180, face: 1, hp: 100 }, { x: 620, face: -1, hp: 100 }], w: null };
+const keys = { l: false, r: false, a: false, j: false, b: false };
+let ac, shake = 0;
+function beep(f) {
+  if (!ac) return;
+  const o = ac.createOscillator(), v = ac.createGain();
+  o.type = 'square'; o.frequency.value = f; v.gain.value = 0.08;
+  v.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + 0.2);
+  o.connect(v).connect(ac.destination); o.start(); o.stop(ac.currentTime + 0.2);
+}
+const send = m => ws && ws.readyState === 1 && ws.send(JSON.stringify(m));
+const say = t => $('status').textContent = t;
+const names = ['काली भेड़', 'सफ़ेद भेड़'];
+
+function start(mode) {
+  const room = $('room').value.trim();
+  if (mode === 'code' && !room) return say('पहले रूम कोड लिखें।');
+  ac = ac || new AudioContext();
+  $('lobby').hidden = true;
+  ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host);
+  ws.onopen = () => send({ t: 'join', room, mode });
+  ws.onclose = () => { endCall(); $('lobby').hidden = false; say('कनेक्शन बंद हुआ। दोबारा जुड़ें।'); };
+  ws.onmessage = e => {
+    const m = JSON.parse(e.data);
+    if (m.t === 'joined') { me = m.id; say('आप ' + names[me] + ' हैं। दोस्त का इंतज़ार है…'); }
+    if (m.t === 'full') { say('यह रूम भरा है, दूसरा कोड डालें।'); ws.onclose = null; ws.close(); $('lobby').hidden = false; }
+    if (m.t === 'ready') { say('लड़ाई शुरू! आप ' + names[me] + ' हैं।'); if (!m.solo) chain = chain.then(startCall).catch(console.warn); }
+    if (m.t === 'left') { endCall(); state.w = null; say('दूसरा खिलाड़ी चला गया।'); }
+    if (m.t === 'rtc') chain = chain.then(() => signal(m.d)).catch(console.warn);
+    if (m.t === 'state') { state = m; if (m.fx === 'hit') { shake = 10; beep(110); } if (m.fx === 'block') beep(520); $('again').hidden = m.w === null; }
+  };
+};
+
+$('join').onclick = () => start('code');
+$('rand').onclick = () => start('random');
+$('solo').onclick = () => start('bot');
+
+function endCall() { if (pc) pc.close(); pc = sender = null; pending = []; }
+async function startCall() {
+  endCall();
+  pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+  pc.onicecandidate = e => e.candidate && send({ t: 'rtc', d: { ice: e.candidate } });
+  pc.ontrack = e => { $('voice').srcObject = new MediaStream([e.track]); $('voice').play().catch(() => {}); };
+  if (me === 0) {
+    sender = pc.addTransceiver('audio', { direction: 'sendrecv' }).sender;
+    if (track) await sender.replaceTrack(track);
+    await pc.setLocalDescription(await pc.createOffer());
+    send({ t: 'rtc', d: { sdp: pc.localDescription } });
+  }
+}
+async function signal(d) {
+  if (!pc) return;
+  if (d.ice) return pc.remoteDescription ? pc.addIceCandidate(d.ice) : pending.push(d.ice);
+  await pc.setRemoteDescription(d.sdp);
+  if (d.sdp.type === 'offer') {
+    const t = pc.getTransceivers()[0];
+    t.direction = 'sendrecv'; sender = t.sender;
+    if (track) await sender.replaceTrack(track);
+    await pc.setLocalDescription(await pc.createAnswer());
+    send({ t: 'rtc', d: { sdp: pc.localDescription } });
+  }
+  for (const c of pending.splice(0)) await pc.addIceCandidate(c);
+}
+
+$('mic').onclick = async () => {
+  try {
+    if (!track) {
+      track = (await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true } })).getAudioTracks()[0];
+      if (sender) await sender.replaceTrack(track);
+    } else track.enabled = !track.enabled;
+    $('mic').textContent = track.enabled ? 'माइक चालू है 🎤' : 'माइक बंद है 🔇';
+  } catch { say('माइक नहीं खुला। ब्राउज़र में अनुमति दें और https लिंक इस्तेमाल करें।'); }
+};
+$('again').onclick = () => send({ t: 'again' });
+
+function press(k, v) { if (keys[k] !== v) { keys[k] = v; send({ t: 'input', ...keys }); } }
+document.querySelectorAll('[data-k]').forEach(b => {
+  b.onpointerdown = () => press(b.dataset.k, true);
+  b.onpointerup = b.onpointerleave = b.onpointercancel = () => press(b.dataset.k, false);
+  b.oncontextmenu = e => e.preventDefault();
+});
+const map = { ArrowLeft: 'l', ArrowRight: 'r', ' ': 'a', ArrowUp: 'j', ArrowDown: 'b' };
+for (const [ev, v] of [['keydown', true], ['keyup', false]])
+  addEventListener(ev, e => { if (map[e.key] && e.target.tagName !== 'INPUT') { e.preventDefault(); press(map[e.key], v); } });
+
+const oval = (x, y, rx, ry, c) => { g.fillStyle = c; g.beginPath(); g.ellipse(x, y, rx, ry, 0, 0, 7); g.fill(); };
+function drawSheep(a, i) {
+  const wool = i ? '#fff' : '#222', skin = i ? '#e8b9a0' : '#555';
+  g.save(); g.translate(a.x, 270 - (a.y || 0)); g.scale(a.face, 1);
+  if (a.stun) g.rotate(-0.18);
+  g.fillStyle = skin;
+  [-35, -15, 15, 33].forEach(x => g.fillRect(x, 10, 10, 40));
+  [[-32,-8],[-10,-24],[18,-22],[32,-2],[12,12],[-18,12],[0,-4]].forEach(p => oval(p[0], p[1], 27, 25, wool));
+  oval(52, -22, 22, 25, skin);
+  oval(36, -34, 13, 7, skin);
+  g.strokeStyle = '#c9a15a'; g.lineWidth = 7; g.beginPath(); g.arc(46, -44, 12, 2.5, 6.8); g.stroke();
+  oval(60, -28, 5, 5, '#fff'); oval(62, -28, 2.5, 2.5, '#000');
+  if (a.block) { g.strokeStyle = '#ffd23f'; g.lineWidth = 6; g.beginPath(); g.arc(20, -5, 80, -1.2, 1.2); g.stroke(); }
+  g.restore();
+}
+function draw() {
+  g.clearRect(0, 0, 800, 360);
+  g.save();
+  if (shake) { g.translate((Math.random() - 0.5) * shake, (Math.random() - 0.5) * shake); shake--; }
+  g.fillStyle = '#69a845'; g.fillRect(0, 315, 800, 45);
+  state.s.forEach(drawSheep);
+  g.font = 'bold 20px system-ui'; g.textAlign = 'left';
+  state.s.forEach((a, i) => {
+    const x = i ? 480 : 20;
+    g.fillStyle = '#222'; g.fillText(names[i] + ' ' + '★'.repeat(state.wins ? state.wins[i] : 0), x, 30);
+    g.fillRect(x, 40, 300, 18);
+    g.fillStyle = '#e63946'; g.fillRect(x, 40, a.hp * 3, 18);
+  });
+  if (state.w !== null) {
+    g.fillStyle = '#222'; g.textAlign = 'center'; g.font = 'bold 44px system-ui';
+    g.fillText(names[state.w] + ' जीत गई!', 400, 140);
+  }
+  g.restore();
+  requestAnimationFrame(draw);
+}
+draw();
+</script>
+</body>
+</html>
